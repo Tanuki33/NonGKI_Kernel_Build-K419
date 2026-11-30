@@ -53,7 +53,10 @@ stays LF-only and BOM-free (PowerShell `>` would add a BOM).
 MidoriSU is deliberately **not pinned**: `config-midori.env` sets only
 `KERNELSU_REPO_BRANCH=xx`, and `scripts/setup-ksu.sh` clones that branch at its
 tip on every build. As of 2026-12-01 the tip is `ec3957a` *"de-inlined susfs"*
-(committed 2026-11-30).
+(committed 2026-11-30); the previous known working revision is `f965e9a`
+(2026-11-24). Both are recorded in `config-midori.env` — roll back by putting a
+hash in `KERNELSU_REPO_BRANCH`, which the setup script resolves with a full
+clone plus a detached checkout.
 
 That commit moved the SUSFS integration into the driver (its own `Kconfig`
 menu, `susfs_init()`, `susfs_set_batch_sid()`, the monitor and uid-filter

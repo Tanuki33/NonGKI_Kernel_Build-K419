@@ -22,7 +22,15 @@ if [ -n "${KERNELSU_REPO:-}" ]; then
     BRANCH="${KERNELSU_REPO_BRANCH:-main}"
     echo "[+] Cloning driver ${KERNELSU_REPO} (${BRANCH})"
     rm -rf "$KSU_DIR_NAME"
-    git clone --depth=1 --single-branch -b "$BRANCH" "$KERNELSU_REPO" "$KSU_DIR_NAME"
+    if ! git clone --depth=1 --single-branch -b "$BRANCH" "$KERNELSU_REPO" "$KSU_DIR_NAME"; then
+        # A commit id cannot be used as a shallow branch, so fall back to a full
+        # clone and detach there. This is what makes KERNELSU_REPO_BRANCH usable
+        # for pinning a known working revision.
+        echo "[+] '${BRANCH}' is not a branch - resolving it as a revision"
+        rm -rf "$KSU_DIR_NAME"
+        git clone "$KERNELSU_REPO" "$KSU_DIR_NAME"
+        git -C "$KSU_DIR_NAME" checkout --detach "$BRANCH"
+    fi
     echo "[+] Driver HEAD: $(git -C "$KSU_DIR_NAME" log -1 --format='%h %ad %s' --date=short)"
 
     ln -sfn "../$KSU_DIR_NAME/kernel" drivers/kernelsu

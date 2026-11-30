@@ -160,6 +160,18 @@ index 5f6551b..e1d4990 100644
  
  #include "arch.h"
  #include "klog.h" // IWYU pragma: keep
+diff --git a/kernel/manager/dynamic_manager.c b/kernel/manager/dynamic_manager.c
+index 8c613cb..65e0378 100644
+--- a/kernel/manager/dynamic_manager.c
++++ b/kernel/manager/dynamic_manager.c
+@@ -9,6 +9,7 @@
+ #include <linux/pid.h>
+ #include <linux/rcupdate.h>
+ #include <linux/sched.h>
++#include <linux/sched/task.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/task_work.h>
 diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
 index 423ce8a..a6120a9 100644
 --- a/kernel/manager/pkg_observer.c

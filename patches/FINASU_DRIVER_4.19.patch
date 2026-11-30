@@ -904,3 +904,18 @@ index 57b2b82..30fae13 100644
  #include <linux/overflow.h>
  #include <linux/sched/signal.h>
  #include <linux/slab.h>
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+index 2252364..6457626 100644
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -3,6 +3,10 @@
+ #include <linux/kallsyms.h>
+ #include <linux/mm.h>
+ #include <linux/ratelimit.h>
++/* tasklist_lock/init_task and task_pgrp()/task_session() live here before the
++ * sched headers were reshuffled; both headers exist on every supported kernel. */
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
+ #include <linux/string.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>

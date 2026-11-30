@@ -171,10 +171,10 @@ index 0000000..889ce20
 +#endif /* _KSU_COMPAT_H */
 diff --git a/kernel/include/ksu_selinux_compat.h b/kernel/include/ksu_selinux_compat.h
 new file mode 100644
-index 0000000..bd4e482
+index 0000000..51afa80
 --- /dev/null
 +++ b/kernel/include/ksu_selinux_compat.h
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,119 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __KSU_SELINUX_COMPAT_H
 +#define __KSU_SELINUX_COMPAT_H
@@ -183,7 +183,12 @@ index 0000000..bd4e482
 +#include <linux/mm.h>
 +#include <linux/string.h>
 +
-+#include "ss/policydb.h"
++/*
++ * services.h is what actually defines struct selinux_ss (and, from 5.10 on,
++ * struct selinux_policy), so include it here rather than relying on every
++ * caller to have it in scope before this header.
++ */
++#include "ss/services.h"
 +
 +/*
 + * The policy patcher is written against the modern layout of struct policydb,

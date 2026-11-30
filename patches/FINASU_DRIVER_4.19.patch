@@ -140,3 +140,23 @@ index a9d2b63..76c1222 100644
 +{
 +}
 +#endif /* >= 5.9 */
+diff --git a/kernel/infra/su_mount_ns.c b/kernel/infra/su_mount_ns.c
+index 5f6551b..e1d4990 100644
+--- a/kernel/infra/su_mount_ns.c
++++ b/kernel/infra/su_mount_ns.c
+@@ -13,7 +13,15 @@
+ #include <linux/syscalls.h>
+ #include <linux/task_work.h>
+ #include <linux/version.h>
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
+ #include <uapi/linux/mount.h>
++#else
++/*
++ * uapi/linux/mount.h only exists from 5.2 on; before that the MS_* flags it
++ * carries are still in uapi/linux/fs.h, which linux/mount.h pulls in for us.
++ */
++#include <linux/mount.h>
++#endif
+ 
+ #include "arch.h"
+ #include "klog.h" // IWYU pragma: keep

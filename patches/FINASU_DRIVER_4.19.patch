@@ -1,5 +1,5 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index 1e96b9a..57da57c 100644
+index 1e96b9a..0aca78e 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
 @@ -111,6 +111,9 @@ endif
@@ -12,6 +12,59 @@ index 1e96b9a..57da57c 100644
  ifeq ($(CONFIG_KSU_SUSFS),y)
  # SUSFS v2.4.0 makes the driver register the types and allow rules it injects.
  # Earlier patch sets have no such entry points, so the call sites are compiled out.
+@@ -227,6 +230,13 @@ ccflags-y += -DKSU_VERSION_FULL=\"$(KSU_VERSION_FULL)\"
+ KSU_NEW_DCACHE_FLUSH := $(shell grep -q __flush_dcache_area $(srctree)/arch/arm64/include/asm/cacheflush.h ; echo $$?)
+ $(info -- KSU_NEW_DCACHE_FLUSH: $(KSU_NEW_DCACHE_FLUSH))
+ 
++# struct seccomp gained a filter_count member in Android's seccomp backport;
++# it is not upstream, so probe the header instead of guessing a version.
++KSU_HAS_SECCOMP_FILTER_COUNT := $(shell grep -qs filter_count $(srctree)/include/linux/seccomp.h && echo 1)
++ifneq ($(KSU_HAS_SECCOMP_FILTER_COUNT),)
++ccflags-y += -DKSU_HAS_SECCOMP_FILTER_COUNT=1
++endif
++
+ 
+ ifndef KSU_EXPECTED_SIZE
+ KSU_EXPECTED_SIZE := 0x033b
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index de2df1b..2f283a7 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -27,6 +27,7 @@
+ #include <security.h>
+ #include <ss/context.h>
+ #include <ss/services.h>
++#include "ksu_selinux_compat.h"
+ #include <ss/mls.h>
+ #include <ss/conditional.h>
+ #include "avc.h"
+@@ -1197,13 +1198,13 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
+     struct type_datum *target;
+     u32 masked = 0;
+ 
+-    source = policydb->type_val_to_struct[scontext->type - 1];
++    source = ksu_type_datum(policydb, scontext->type - 1);
+     BUG_ON(!source);
+ 
+     if (!source->bounds)
+         return;
+ 
+-    target = policydb->type_val_to_struct[tcontext->type - 1];
++    target = ksu_type_datum(policydb, tcontext->type - 1);
+     BUG_ON(!target);
+ 
+     memset(&lo_avd, 0, sizeof(lo_avd));
+@@ -1448,8 +1449,8 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
+      */
+     avkey.target_class = tclass;
+     avkey.specified = AVTAB_AV | AVTAB_XPERMS;
+-    sattr = &policydb->type_attr_map_array[scontext->type - 1];
+-    tattr = &policydb->type_attr_map_array[tcontext->type - 1];
++    sattr = ksu_type_attr_map(policydb, scontext->type - 1);
++    tattr = ksu_type_attr_map(policydb, tcontext->type - 1);
+     ebitmap_for_each_positive_bit(sattr, snode, i)
+     {
+         ebitmap_for_each_positive_bit(tattr, tnode, j)
 diff --git a/kernel/include/ksu_compat.h b/kernel/include/ksu_compat.h
 new file mode 100644
 index 0000000..889ce20
@@ -47,6 +100,87 @@ index 0000000..889ce20
 +#endif
 +
 +#endif /* _KSU_COMPAT_H */
+diff --git a/kernel/include/ksu_selinux_compat.h b/kernel/include/ksu_selinux_compat.h
+new file mode 100644
+index 0000000..ea7bc4b
+--- /dev/null
++++ b/kernel/include/ksu_selinux_compat.h
+@@ -0,0 +1,75 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __KSU_SELINUX_COMPAT_H
++#define __KSU_SELINUX_COMPAT_H
++
++#include <linux/version.h>
++
++/*
++ * The policy patcher is written against the modern layout of struct policydb,
++ * where the type maps are plain arrays. 4.19 still keeps them in flex_arrays --
++ * they were only flattened in 5.2 -- so give both shapes one interface here
++ * instead of carrying two copies of every caller.
++ */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 2, 0)
++
++#include <linux/flex_array.h>
++
++static inline struct ebitmap *ksu_type_attr_map(struct policydb *db, unsigned int idx)
++{
++	return flex_array_get(db->type_attr_map_array, idx);
++}
++
++static inline struct type_datum *ksu_type_datum(struct policydb *db, unsigned int idx)
++{
++	struct type_datum **slot = flex_array_get(db->type_val_to_struct_array, idx);
++
++	return slot ? *slot : NULL;
++}
++
++/*
++ * flex_array has no realloc, which is why add_type() cannot grow the maps with
++ * kvrealloc() here: allocate a larger array, copy the elements over and drop
++ * the old one. Fresh elements come from kmalloc'd pages, so callers initialise
++ * the ones they add.
++ */
++static inline struct flex_array *ksu_flex_array_grow(struct flex_array *fa, unsigned int elem_size, unsigned int old_nr,
++						     unsigned int new_nr)
++{
++	struct flex_array *nfa;
++	unsigned int i;
++
++	nfa = flex_array_alloc(elem_size, new_nr, GFP_KERNEL);
++	if (!nfa)
++		return NULL;
++	if (flex_array_prealloc(nfa, 0, new_nr, GFP_KERNEL)) {
++		flex_array_free(nfa);
++		return NULL;
++	}
++
++	for (i = 0; i < old_nr; i++) {
++		void *src = flex_array_get(fa, i);
++		void *dst = flex_array_get(nfa, i);
++
++		if (src && dst)
++			memcpy(dst, src, elem_size);
++	}
++
++	flex_array_free(fa);
++	return nfa;
++}
++
++#else /* >= 5.2 */
++
++static inline struct ebitmap *ksu_type_attr_map(struct policydb *db, unsigned int idx)
++{
++	return &db->type_attr_map_array[idx];
++}
++
++static inline struct type_datum *ksu_type_datum(struct policydb *db, unsigned int idx)
++{
++	return db->type_val_to_struct[idx];
++}
++
++#endif /* >= 5.2 */
++
++#endif /* __KSU_SELINUX_COMPAT_H */
 diff --git a/kernel/infra/file_wrapper.c b/kernel/infra/file_wrapper.c
 index d23a465..58fed74 100644
 --- a/kernel/infra/file_wrapper.c
@@ -237,3 +371,125 @@ index 423ce8a..a6120a9 100644
  };
  
  static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark **out)
+diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
+index 33cb509..c8d862b 100644
+--- a/kernel/policy/allowlist.c
++++ b/kernel/policy/allowlist.c
+@@ -16,6 +16,7 @@
+ #include <linux/compiler_types.h>
+ #include <linux/hashtable.h>
+ #include <linux/kref.h>
++#include <linux/sched/task.h>
+ 
+ #include "klog.h" // IWYU pragma: keep
+ #include "ksu.h"
+diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
+index 10d0326..6a5e07b 100644
+--- a/kernel/policy/app_profile.c
++++ b/kernel/policy/app_profile.c
+@@ -101,7 +101,13 @@ static void disable_seccomp(void)
+ 
+     current->seccomp.mode = 0;
+     current->seccomp.filter = NULL;
++#ifdef KSU_HAS_SECCOMP_FILTER_COUNT
++    /*
++     * Newer trees keep a count of the filters a task has piled up; clearing
++     * mode and filter is enough when the field does not exist (4.19).
++     */
+     atomic_set(&current->seccomp.filter_count, 0);
++#endif
+     spin_unlock_irq(&current->sighand->siglock);
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
+index 569a003..62927c6 100644
+--- a/kernel/selinux/sepolicy.c
++++ b/kernel/selinux/sepolicy.c
+@@ -13,6 +13,7 @@
+ #include "sepolicy.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "ss/symtab.h"
++#include "ksu_selinux_compat.h"
+ 
+ #ifdef KSU_SUSFS_HAS_TYPE_REGISTRATION
+ extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 type, u32 orig_avd_allowed);
+@@ -551,6 +552,7 @@ static const struct hashtab_key_params filenametr_key_params = {
+ };
+ #endif
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+ static bool add_filename_trans(struct policydb *db, const char *s, const char *t, const char *c, const char *d,
+                                const char *o)
+ {
+@@ -638,6 +640,20 @@ free_trans:
+ out:
+     return false;
+ }
++#else
++/*
++ * 4.19 keys filename transitions by a different structure (compat hashes with
++ * stype/ttype in the key) and has no implementation for that layout here. Skip
++ * the rule and say so once: the other rule kinds still apply, and a missing file
++ * transition only affects labelling of files under one directory rule.
++ */
++static bool add_filename_trans(struct policydb *db, const char *s, const char *t, const char *c, const char *d,
++                               const char *o)
++{
++    pr_warn_once("add_filename_trans: unsupported on this kernel, skipping %s %s %s %s\n", s, t, c, d);
++    return false;
++}
++#endif /* >= 5.9 */
+ 
+ static bool add_genfscon(struct policydb *db, const char *fs_name, const char *path, const char *context)
+ {
+@@ -699,6 +715,33 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+         return false;
+     }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 2, 0)
++    /* flex_array cannot be realloc'd in place, so grow each map one type at a time. */
++    db->type_attr_map_array = ksu_flex_array_grow(db->type_attr_map_array, sizeof(struct ebitmap), value - 1, value);
++    if (!db->type_attr_map_array) {
++        pr_err("add_type: grow type_attr_map_array failed\n");
++        return false;
++    }
++
++    db->type_val_to_struct_array =
++        ksu_flex_array_grow(db->type_val_to_struct_array, sizeof(struct type_datum *), value - 1, value);
++    if (!db->type_val_to_struct_array) {
++        pr_err("add_type: grow type_val_to_struct_array failed\n");
++        return false;
++    }
++
++    db->sym_val_to_name[SYM_TYPES] =
++        ksu_flex_array_grow(db->sym_val_to_name[SYM_TYPES], sizeof(char *), value - 1, value);
++    if (!db->sym_val_to_name[SYM_TYPES]) {
++        pr_err("add_type: grow val_to_name failed\n");
++        return false;
++    }
++
++    ebitmap_init(ksu_type_attr_map(db, value - 1));
++    ebitmap_set_bit(ksu_type_attr_map(db, value - 1), value - 1, 1);
++    *(struct type_datum **)flex_array_get(db->type_val_to_struct_array, value - 1) = type;
++    *(char **)flex_array_get(db->sym_val_to_name[SYM_TYPES], value - 1) = key;
++#else
+     struct ebitmap *new_type_attr_map_array =
+         ksu_kvrealloc(db->type_attr_map_array, value * sizeof(struct ebitmap), (value - 1) * sizeof(struct ebitmap));
+ 
+@@ -731,6 +774,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+ 
+     db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
+     db->sym_val_to_name[SYM_TYPES][value - 1] = key;
++#endif
+ 
+     int i;
+     for (i = 0; i < db->p_roles.nprim; ++i) {
+@@ -770,7 +814,7 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
+ 
+ static void add_typeattribute_raw(struct policydb *db, struct type_datum *type, struct type_datum *attr)
+ {
+-    struct ebitmap *sattr = &db->type_attr_map_array[type->value - 1];
++    struct ebitmap *sattr = ksu_type_attr_map(db, type->value - 1);
+     ebitmap_set_bit(sattr, attr->value - 1, 1);
+ 
+     struct hashtab_node *node;

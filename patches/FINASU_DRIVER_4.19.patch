@@ -160,3 +160,68 @@ index 5f6551b..e1d4990 100644
  
  #include "arch.h"
  #include "klog.h" // IWYU pragma: keep
+diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
+index 423ce8a..a6120a9 100644
+--- a/kernel/manager/pkg_observer.c
++++ b/kernel/manager/pkg_observer.c
+@@ -62,22 +62,56 @@ static void ksu_defer_track_throne(void)
+     track_throne(false);
+ }
+ 
+-static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct inode *inode, struct inode *dir,
+-                                  const struct qstr *file_name, u32 cookie)
++static void ksu_check_packages_list(u32 mask, const struct qstr *file_name)
+ {
+     if (!file_name)
+-        return 0;
++        return;
+     if (mask & FS_ISDIR)
+-        return 0;
++        return;
+     if (file_name->len == 13 && !memcmp(file_name->name, "packages.list", 13)) {
+         pr_info("packages.list detected: %d\n", mask);
+         ksu_defer_track_throne();
+     }
++}
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
++static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct inode *inode, struct inode *dir,
++                                  const struct qstr *file_name, u32 cookie)
++{
++    ksu_check_packages_list(mask, file_name);
+     return 0;
+ }
++#else
++/*
++ * 4.19 has no per-mark inode callback: the group learns about the event through
++ * handle_event(), which passes the parent directory as @inode, the child as
++ * @data and a NUL-terminated name instead of a qstr. Nothing here needs the
++ * inodes, so rebuild the qstr and run the same check.
++ */
++static int ksu_handle_event_419(struct fsnotify_group *group, struct inode *inode, u32 mask, const void *data,
++                                int data_type, const unsigned char *file_name, u32 cookie,
++                                struct fsnotify_iter_info *iter_info)
++{
++    struct qstr name;
++
++    if (!file_name)
++        return 0;
++
++    name.name = file_name;
++    name.len = strlen((const char *)file_name);
++    name.hash = 0;
++
++    ksu_check_packages_list(mask, &name);
++    return 0;
++}
++#endif /* >= 5.9 */
+ 
+ static const struct fsnotify_ops ksu_ops = {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+     .handle_inode_event = ksu_handle_inode_event,
++#else
++    .handle_event = ksu_handle_event_419,
++#endif
+ };
+ 
+ static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark **out)

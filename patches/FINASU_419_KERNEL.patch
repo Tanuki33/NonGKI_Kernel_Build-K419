@@ -37,3 +37,34 @@ index cac1491..771e546 100644
  /*
   * __detach_mounts - lazily unmount all mounts on the specified dentry
   *
+@@ -2244,7 +2244,30 @@ static int do_change_type(struct path *path, int ms_flags)
+ 	namespace_unlock();
+ 	return err;
+ }
+ 
++#ifdef CONFIG_KSU
++/*
++ * path_mount - change mount propagation on an already-resolved path
++ *
++ * The built-in driver calls this only to turn the root of a freshly unshared
++ * namespace private (MS_PRIVATE | MS_REC), which is exactly what
++ * do_change_type() does. Mainline's path_mount() also carries real mounts and
++ * remounts, but those still live in do_mount() on 4.19, so anything else is
++ * refused here rather than half-implemented: a caller that wants a real mount
++ * has to go through the syscall.
++ */
++int path_mount(const char *dev_name, struct path *path, const char *type_page,
++	       unsigned long flags, void *data_page)
++{
++	if (dev_name || type_page || data_page)
++		return -EINVAL;
++	if (!(flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE)))
++		return -EINVAL;
++
++	return do_change_type(path, flags);
++}
++#endif /* CONFIG_KSU */
++
+ /*
+  * do loopback mount.
+  */

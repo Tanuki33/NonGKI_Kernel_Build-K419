@@ -91,10 +91,12 @@ Legend: ✅ shipped/tested · ⚪ available but not tested in this repo · ❌ n
 * **FinaSU** is a fourth target (`build_finasu` in the workflow,
   [`config-finasu.env`](config-finasu.env)): driver built in from
   [`LyraVoid/FinaSU`](https://github.com/LyraVoid/FinaSU) with its default Tracepoint
-  backend, so like MidoriSU it applies **no kernel source patch** — it only needs the
-  Kconfig dependencies (`KPROBES`, `KALLSYMS_ALL`, `FTRACE_SYSCALLS`,
-  `HEADERS_INSTALL`, `EXT4_FS`). SUSFS is off for this target, and the first build is
-  still unproven on this tree.
+  backend. FinaSU targets 5.10+, so this target also carries
+  [`patches/FINASU_DRIVER_4.19.patch`](patches/FINASU_DRIVER_4.19.patch) (driver shims,
+  including the pre-5.10 SELinux policy backend) and
+  [`patches/FINASU_419_KERNEL.patch`](patches/FINASU_419_KERNEL.patch) (`path_umount()`).
+  `selinux_hide` and filename transitions have no 4.19 backing and report themselves
+  unavailable. SUSFS is off for this target, and the result is still unproven on device.
 
 ## Options Guide
 

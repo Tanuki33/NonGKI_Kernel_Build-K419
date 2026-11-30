@@ -1,5 +1,5 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index 1e96b9a..0aca78e 100644
+index 1e96b9a..f9795cd 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
 @@ -111,6 +111,9 @@ endif
@@ -12,7 +12,7 @@ index 1e96b9a..0aca78e 100644
  ifeq ($(CONFIG_KSU_SUSFS),y)
  # SUSFS v2.4.0 makes the driver register the types and allow rules it injects.
  # Earlier patch sets have no such entry points, so the call sites are compiled out.
-@@ -227,6 +230,13 @@ ccflags-y += -DKSU_VERSION_FULL=\"$(KSU_VERSION_FULL)\"
+@@ -227,6 +230,20 @@ ccflags-y += -DKSU_VERSION_FULL=\"$(KSU_VERSION_FULL)\"
  KSU_NEW_DCACHE_FLUSH := $(shell grep -q __flush_dcache_area $(srctree)/arch/arm64/include/asm/cacheflush.h ; echo $$?)
  $(info -- KSU_NEW_DCACHE_FLUSH: $(KSU_NEW_DCACHE_FLUSH))
  
@@ -23,11 +23,18 @@ index 1e96b9a..0aca78e 100644
 +ccflags-y += -DKSU_HAS_SECCOMP_FILTER_COUNT=1
 +endif
 +
++# The avtab keeps its buckets in a flex_array before the table was reworked
++# into a plain pointer array; the rule editor has to index it differently.
++KSU_AVTAB_FLEX_ARRAY := $(shell grep -qs 'struct flex_array \*htable' $(srctree)/security/selinux/ss/avtab.h && echo 1)
++ifneq ($(KSU_AVTAB_FLEX_ARRAY),)
++ccflags-y += -DKSU_AVTAB_FLEX_ARRAY=1
++endif
++
  
  ifndef KSU_EXPECTED_SIZE
  KSU_EXPECTED_SIZE := 0x033b
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index de2df1b..2f283a7 100644
+index de2df1b..0e2062c 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -27,6 +27,7 @@
@@ -38,7 +45,63 @@ index de2df1b..2f283a7 100644
  #include <ss/mls.h>
  #include <ss/conditional.h>
  #include "avc.h"
-@@ -1197,13 +1198,13 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
+@@ -41,6 +42,55 @@
+ #endif
+ #include "util.h"
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++/*
++ * The engine below rebuilds and inspects the security server's internals: it
++ * duplicates struct selinux_policy, resolves SIDs against a private sidtab and
++ * swaps the live policy pointer. 4.19 keeps the policy in selinux_state.ss and
++ * has no selinux_policy object, so there is nothing to stand on here. Keep the
++ * exported surface for the rest of the driver, report the feature as
++ * unavailable and leave it off.
++ */
++#include <linux/cache.h>
++#include <linux/slab.h>
++
++bool ksu_selinux_hide_enabled __read_mostly = false;
++bool ksu_selinux_hide_running __read_mostly = false;
++
++void __init ksu_selinux_hide_init(void)
++{
++    pr_info("selinux_hide: unavailable on this kernel\n");
++}
++
++void __exit ksu_selinux_hide_exit(void)
++{
++}
++
++void ksu_selinux_hide_handle_second_stage(void)
++{
++}
++
++void ksu_selinux_hide_handle_post_fs_data(void)
++{
++}
++
++void ksu_selinux_hide_drop_backup_if_unused(void)
++{
++    /*
++     * apply_kernelsu_rules() still snapshots the policy for late-load, but no
++     * engine consults it here, so release it once boot is done.
++     */
++    if (!backup_sepolicy)
++        return;
++
++    sidtab_destroy(backup_sepolicy->sidtab);
++    kfree(backup_sepolicy->sidtab);
++    ksu_destroy_sepolicy(backup_sepolicy);
++    backup_sepolicy = NULL;
++}
++
++#else /* >= 5.10 */
++
+ static DEFINE_MUTEX(selinux_hide_mutex);
+ bool ksu_selinux_hide_enabled __read_mostly = false;
+ bool ksu_selinux_hide_running __read_mostly = false;
+@@ -1197,13 +1247,13 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
      struct type_datum *target;
      u32 masked = 0;
  
@@ -54,7 +117,7 @@ index de2df1b..2f283a7 100644
      BUG_ON(!target);
  
      memset(&lo_avd, 0, sizeof(lo_avd));
-@@ -1448,8 +1449,8 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
+@@ -1448,8 +1498,8 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
       */
      avkey.target_class = tclass;
      avkey.specified = AVTAB_AV | AVTAB_XPERMS;
@@ -65,6 +128,12 @@ index de2df1b..2f283a7 100644
      ebitmap_for_each_positive_bit(sattr, snode, i)
      {
          ebitmap_for_each_positive_bit(tattr, tnode, j)
+@@ -1556,3 +1606,5 @@ allow:
+     avd->allowed = 0xffffffff;
+     goto out;
+ }
++
++#endif /* >= 5.10 */
 diff --git a/kernel/include/ksu_compat.h b/kernel/include/ksu_compat.h
 new file mode 100644
 index 0000000..889ce20
@@ -102,15 +171,19 @@ index 0000000..889ce20
 +#endif /* _KSU_COMPAT_H */
 diff --git a/kernel/include/ksu_selinux_compat.h b/kernel/include/ksu_selinux_compat.h
 new file mode 100644
-index 0000000..ea7bc4b
+index 0000000..bd4e482
 --- /dev/null
 +++ b/kernel/include/ksu_selinux_compat.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,114 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __KSU_SELINUX_COMPAT_H
 +#define __KSU_SELINUX_COMPAT_H
 +
 +#include <linux/version.h>
++#include <linux/mm.h>
++#include <linux/string.h>
++
++#include "ss/policydb.h"
 +
 +/*
 + * The policy patcher is written against the modern layout of struct policydb,
@@ -179,6 +252,41 @@ index 0000000..ea7bc4b
 +}
 +
 +#endif /* >= 5.2 */
++
++/*
++ * struct selinux_policy only exists from 5.10 on. Before that the security
++ * server keeps the policy database and its SID table in selinux_state.ss, a
++ * policy reload swaps the database under ss->policy_rwlock and the SID table
++ * survives it. Give the rule patcher one shape to work with: snapshot the live
++ * fields into a caller-owned struct, patch a duplicate, then swap it in.
++ *
++ * The snapshot borrows the live structures: it must not outlive the store it
++ * was taken from, and it is only ever read (policydb_write() serialises it).
++ */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++
++#include <security.h>
++
++struct selinux_policy {
++	struct sidtab *sidtab;
++	struct policydb policydb;
++	u32 latest_granting;
++};
++
++static inline struct selinux_policy *ksu_selinux_policy_snapshot(struct selinux_policy *snap)
++{
++	/* ss is allocated by selinux_init(), but the policy loads much later. */
++	if (!selinux_state.ss || !selinux_initialized(&selinux_state))
++		return NULL;
++
++	snap->sidtab = selinux_state.ss->sidtab;
++	snap->policydb = selinux_state.ss->policydb;
++	snap->latest_granting = selinux_state.ss->latest_granting;
++
++	return snap;
++}
++
++#endif /* < 5.10 */
 +
 +#endif /* __KSU_SELINUX_COMPAT_H */
 diff --git a/kernel/infra/file_wrapper.c b/kernel/infra/file_wrapper.c
@@ -401,11 +509,244 @@ index 10d0326..6a5e07b 100644
      spin_unlock_irq(&current->sighand->siglock);
  
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
+index 569ab15..ab065fc 100644
+--- a/kernel/selinux/rules.c
++++ b/kernel/selinux/rules.c
+@@ -4,6 +4,7 @@
+ #include <linux/types.h>
+ #include <linux/version.h>
+ #include <linux/lockdep.h>
++#include <linux/mutex.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ 
+@@ -11,12 +12,23 @@
+ #include "klog.h" // IWYU pragma: keep
+ #include "selinux.h"
+ #include "sepolicy.h"
++#include "ksu_selinux_compat.h"
+ #include "ss/services.h"
+ #include "linux/lsm_audit.h" // IWYU pragma: keep
+ #include "xfrm.h"
+ 
+ struct selinux_policy *backup_sepolicy;
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++/*
++ * 4.19 has no selinux_state.policy_mutex. These kernels still need the two
++ * rule entry points below to serialise their duplicate-and-install sequence,
++ * so give them a lock of their own; it is only ever taken outside the policy
++ * rwlock, which stays the fast path for readers.
++ */
++static DEFINE_MUTEX(ksu_sepolicy_mutex);
++#endif
++
+ #define SELINUX_POLICY_INSTEAD_SELINUX_SS
+ 
+ #define ALL NULL
+@@ -47,18 +59,60 @@ static void reset_avc_cache(u32 seqno)
+     selinux_xfrm_notify_policyload();
+ }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++/*
++ * Install a patched policy the way security_load_policy() does on these
++ * kernels: swap the database under the SID-table rwlock and free the previous
++ * one once readers can no longer see it.
++ *
++ * The SID table is deliberately left alone. It belongs to the live policy, and
++ * the duplicate was serialised from that same policy, so every SID an existing
++ * task or inode holds still resolves; only the database the rules point into
++ * changes.
++ */
++static void ksu_install_sepolicy(struct selinux_policy *pol)
++{
++    unsigned long flags;
++    struct policydb old_db;
++
++    write_lock_irqsave(&selinux_state.ss->policy_rwlock, flags);
++    old_db = selinux_state.ss->policydb;
++    memcpy(&selinux_state.ss->policydb, &pol->policydb, sizeof(pol->policydb));
++    WRITE_ONCE(selinux_state.ss->latest_granting, pol->latest_granting);
++    write_unlock_irqrestore(&selinux_state.ss->policy_rwlock, flags);
++
++    policydb_destroy(&old_db);
++    /* the database itself is live now, only the wrapper goes away */
++    kfree(pol);
++}
++#endif /* < 5.10 */
++
+ void apply_kernelsu_rules()
+ {
+     struct selinux_policy *pol, *old_pol;
+     struct policydb *db;
++    u32 avc_seqno = 0;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++    struct selinux_policy old_snap;
++#endif
+ 
+     if (!getenforce()) {
+         pr_info("SELinux permissive or disabled, apply rules!\n");
+     }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++    mutex_lock(&ksu_sepolicy_mutex);
++    old_pol = ksu_selinux_policy_snapshot(&old_snap);
++#else
+     mutex_lock(&selinux_state.policy_mutex);
+ 
+     old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
++#endif
++    if (!old_pol) {
++        pr_warn("SELinux policy is not loaded, skipping rule patching\n");
++        goto out_unlock;
++    }
++
+     backup_sepolicy = ksu_dup_sepolicy(old_pol);
+     if (IS_ERR(backup_sepolicy)) {
+         pr_err("failed to create backup sepolicy: %ld\n", PTR_ERR(backup_sepolicy));
+@@ -91,8 +145,15 @@ void apply_kernelsu_rules()
+ 
+ #if !defined(CONFIG_KSU_SUSFS) || !defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
+     pol->latest_granting = old_pol->latest_granting + 1;
++    /*
++     * The original-type bookkeeping only feeds the selinux_hide engine, which
++     * has no backend before 5.10; on those kernels the snapshot is a stack copy
++     * and comparing it by address would reset the metadata on every batch.
++     */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+     if (!ksu_set_original_types(db, &old_pol->policydb, pol->latest_granting))
+         pr_warn("failed to save original type metadata, use backup lookups\n");
++#endif
+ #endif
+ 
+     ksu_type(db, KERNEL_SU_DOMAIN, "domain");
+@@ -175,20 +236,30 @@ void apply_kernelsu_rules()
+     ksu_allow(db, "zygote", "labeledfs", "filesystem", "unmount");
+ #endif
+ 
++#ifdef KSU_SUSFS_HAS_TYPE_REGISTRATION
++    avc_seqno = 0;
++#else
++    avc_seqno = pol->latest_granting;
++#endif
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++    ksu_install_sepolicy(pol);
++#else
+     rcu_assign_pointer(selinux_state.policy, pol);
+     synchronize_rcu();
+     ksu_destroy_sepolicy(old_pol);
+-
+-#ifdef KSU_SUSFS_HAS_TYPE_REGISTRATION
+-    reset_avc_cache(0);
+-#else
+-    reset_avc_cache(pol->latest_granting);
+ #endif
++
++    reset_avc_cache(avc_seqno);
+ #ifdef CONFIG_KSU_SUSFS
+     susfs_set_batch_sid();
+ #endif
+ out_unlock:
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++    mutex_unlock(&ksu_sepolicy_mutex);
++#else
+     mutex_unlock(&selinux_state.policy_mutex);
++#endif
+ }
+ 
+ #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
+@@ -465,6 +536,10 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+     int ret;
+     int success_cmd_count;
+     u32 cmd_index;
++    u32 avc_seqno = 0;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++    struct selinux_policy old_snap;
++#endif
+ 
+     if (!user_data || !data_len) {
+         return -EINVAL;
+@@ -488,9 +563,19 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+         pr_info("SELinux permissive or disabled when handle policy!\n");
+     }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++    mutex_lock(&ksu_sepolicy_mutex);
++    old_pol = ksu_selinux_policy_snapshot(&old_snap);
++#else
+     mutex_lock(&selinux_state.policy_mutex);
+ 
+     old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
++#endif
++    if (!old_pol) {
++        ret = -EINVAL;
++        pr_warn("SELinux policy is not loaded, cannot apply rules\n");
++        goto out_unlock;
++    }
+     pol = ksu_dup_sepolicy(old_pol);
+     if (IS_ERR(pol)) {
+         ret = PTR_ERR(pol);
+@@ -543,19 +628,27 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+ 
+ #if !defined(CONFIG_KSU_SUSFS) || !defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
+     pol->latest_granting = old_pol->latest_granting + 1;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+     if (!ksu_advance_original_types(db, &old_pol->policydb, old_pol->latest_granting, pol->latest_granting))
+         pr_warn("failed to carry original type metadata, use backup lookups\n");
+ #endif
++#endif
++
++#ifdef KSU_SUSFS_HAS_TYPE_REGISTRATION
++    avc_seqno = 0;
++#else
++    avc_seqno = pol->latest_granting;
++#endif
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++    ksu_install_sepolicy(pol);
++#else
+     rcu_assign_pointer(selinux_state.policy, pol);
+     synchronize_rcu();
+     ksu_destroy_sepolicy(old_pol);
+-
+-#ifdef KSU_SUSFS_HAS_TYPE_REGISTRATION
+-    reset_avc_cache(0);
+-#else
+-    reset_avc_cache(pol->latest_granting);
+ #endif
++
++    reset_avc_cache(avc_seqno);
+ #ifdef CONFIG_KSU_SUSFS
+     susfs_set_batch_sid();
+ #endif
+@@ -565,7 +658,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+ out_drop_new_policy:
+     ksu_destroy_sepolicy(pol);
+ out_unlock:
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++    mutex_unlock(&ksu_sepolicy_mutex);
++#else
+     mutex_unlock(&selinux_state.policy_mutex);
++#endif
+ out_free:
+     kvfree(payload);
+ 
 diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
-index 569a003..62927c6 100644
+index 569a003..e4efed8 100644
 --- a/kernel/selinux/sepolicy.c
 +++ b/kernel/selinux/sepolicy.c
-@@ -13,6 +13,7 @@
+@@ -5,6 +5,7 @@
+ #include "ss/policydb.h"
+ #include "ss/services.h"
+ #include <linux/gfp.h>
++#include <linux/mm.h>
+ #include <linux/printk.h>
+ #include <linux/slab.h>
+ #include <linux/version.h>
+@@ -13,6 +14,7 @@
  #include "sepolicy.h"
  #include "klog.h" // IWYU pragma: keep
  #include "ss/symtab.h"
@@ -413,7 +754,58 @@ index 569a003..62927c6 100644
  
  #ifdef KSU_SUSFS_HAS_TYPE_REGISTRATION
  extern int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 type, u32 orig_avd_allowed);
-@@ -551,6 +552,7 @@ static const struct hashtab_key_params filenametr_key_params = {
+@@ -90,7 +92,23 @@ static u32 ksu_original_types_generation;
+ #define symtab_insert(s, name, datum) hashtab_insert((s)->table, name, datum)
+ #endif
+ 
+-#define avtab_for_each(avtab, cur) ksu_hash_for_each(avtab.htable, avtab.nslot, cur)
++/*
++ * The avtab kept its buckets in a flex_array until the table was reworked into
++ * a plain pointer array. The bucket helpers below pick the right shape so the
++ * rule editor can walk and unlink a single bucket either way.
++ */
++#ifdef KSU_AVTAB_FLEX_ARRAY
++#define ksu_avtab_bucket(avtab, idx) ((struct avtab_node **)flex_array_get((avtab).htable, (idx)))
++#else
++#define ksu_avtab_bucket(avtab, idx) (&(avtab).htable[(idx)])
++#endif
++
++#define ksu_avtab_bucket_head(avtab, idx) (ksu_avtab_bucket(avtab, idx) ? *ksu_avtab_bucket(avtab, idx) : NULL)
++
++#define avtab_for_each(avtab, cur)                                                                                     \
++    int i;                                                                                                             \
++    for (i = 0; i < (int)(avtab).nslot; ++i)                                                                           \
++        for (cur = ksu_avtab_bucket_head(avtab, i); cur; cur = cur->next)
+ 
+ static struct avtab_node *get_avtab_node(struct policydb *db, struct avtab_key *key,
+                                          struct avtab_extended_perms *xperms)
+@@ -172,14 +190,14 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
+ 
+     for (i = 0; i < db->te_avtab.nslot; i++) {
+         prev = NULL;
+-        for (n = db->te_avtab.htable[i]; n; prev = n, n = n->next) {
++        for (n = ksu_avtab_bucket_head(db->te_avtab, i); n; prev = n, n = n->next) {
+             if (n != node)
+                 continue;
+ 
+             if (prev)
+                 prev->next = n->next;
+             else
+-                db->te_avtab.htable[i] = n->next;
++                *ksu_avtab_bucket(db->te_avtab, i) = n->next;
+ 
+             if (db->te_avtab.nel > 0)
+                 db->te_avtab.nel--;
+@@ -192,7 +210,7 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
+                 // data is u32
+                 shrink_size += sizeof(n->datum.u.data);
+             n->next = NULL;
+-            removed.htable[0] = n;
++            *ksu_avtab_bucket(removed, 0) = n;
+             removed.nel = 1;
+             avtab_destroy(&removed);
+             if (db->len >= shrink_size)
+@@ -551,6 +569,7 @@ static const struct hashtab_key_params filenametr_key_params = {
  };
  #endif
  
@@ -421,7 +813,7 @@ index 569a003..62927c6 100644
  static bool add_filename_trans(struct policydb *db, const char *s, const char *t, const char *c, const char *d,
                                 const char *o)
  {
-@@ -638,6 +640,20 @@ free_trans:
+@@ -638,6 +657,20 @@ free_trans:
  out:
      return false;
  }
@@ -442,7 +834,7 @@ index 569a003..62927c6 100644
  
  static bool add_genfscon(struct policydb *db, const char *fs_name, const char *path, const char *context)
  {
-@@ -699,6 +715,33 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+@@ -699,6 +732,33 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
          return false;
      }
  
@@ -476,7 +868,7 @@ index 569a003..62927c6 100644
      struct ebitmap *new_type_attr_map_array =
          ksu_kvrealloc(db->type_attr_map_array, value * sizeof(struct ebitmap), (value - 1) * sizeof(struct ebitmap));
  
-@@ -731,6 +774,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+@@ -731,6 +791,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
  
      db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
      db->sym_val_to_name[SYM_TYPES][value - 1] = key;
@@ -484,7 +876,7 @@ index 569a003..62927c6 100644
  
      int i;
      for (i = 0; i < db->p_roles.nprim; ++i) {
-@@ -770,7 +814,7 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
+@@ -770,7 +831,7 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
  
  static void add_typeattribute_raw(struct policydb *db, struct type_datum *type, struct type_datum *attr)
  {

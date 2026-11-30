@@ -1,5 +1,5 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index 1e96b9a..f9795cd 100644
+index 32efc08..6bda065 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
 @@ -111,6 +111,9 @@ endif
@@ -12,7 +12,7 @@ index 1e96b9a..f9795cd 100644
  ifeq ($(CONFIG_KSU_SUSFS),y)
  # SUSFS v2.4.0 makes the driver register the types and allow rules it injects.
  # Earlier patch sets have no such entry points, so the call sites are compiled out.
-@@ -227,6 +230,20 @@ ccflags-y += -DKSU_VERSION_FULL=\"$(KSU_VERSION_FULL)\"
+@@ -250,6 +253,20 @@ ccflags-y += -DKSU_VERSION_FULL=\"$(KSU_VERSION_FULL)\"
  KSU_NEW_DCACHE_FLUSH := $(shell grep -q __flush_dcache_area $(srctree)/arch/arm64/include/asm/cacheflush.h ; echo $$?)
  $(info -- KSU_NEW_DCACHE_FLUSH: $(KSU_NEW_DCACHE_FLUSH))
  
@@ -34,7 +34,7 @@ index 1e96b9a..f9795cd 100644
  ifndef KSU_EXPECTED_SIZE
  KSU_EXPECTED_SIZE := 0x033b
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index de2df1b..0e2062c 100644
+index c504ad6..bcdc8ec 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -27,6 +27,7 @@
@@ -45,9 +45,9 @@ index de2df1b..0e2062c 100644
  #include <ss/mls.h>
  #include <ss/conditional.h>
  #include "avc.h"
-@@ -41,6 +42,55 @@
- #endif
- #include "util.h"
+@@ -45,6 +46,55 @@
+ 
+ #define KSU_SELINUX_HIDE_AVAILABLE (IS_ENABLED(KSU_SELINUX_HIDE_RUNTIME) || IS_ENABLED(KSU_SUSFS_HAS_SELINUX_HOOKS))
  
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
 +/*
@@ -101,7 +101,7 @@ index de2df1b..0e2062c 100644
  static DEFINE_MUTEX(selinux_hide_mutex);
  bool ksu_selinux_hide_enabled __read_mostly = false;
  bool ksu_selinux_hide_running __read_mostly = false;
-@@ -1197,13 +1247,13 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
+@@ -1233,13 +1283,13 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
      struct type_datum *target;
      u32 masked = 0;
  
@@ -117,7 +117,7 @@ index de2df1b..0e2062c 100644
      BUG_ON(!target);
  
      memset(&lo_avd, 0, sizeof(lo_avd));
-@@ -1448,8 +1498,8 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
+@@ -1484,8 +1534,8 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
       */
      avkey.target_class = tclass;
      avkey.specified = AVTAB_AV | AVTAB_XPERMS;
@@ -128,7 +128,7 @@ index de2df1b..0e2062c 100644
      ebitmap_for_each_positive_bit(sattr, snode, i)
      {
          ebitmap_for_each_positive_bit(tattr, tnode, j)
-@@ -1556,3 +1606,5 @@ allow:
+@@ -1592,3 +1642,5 @@ allow:
      avd->allowed = 0xffffffff;
      goto out;
  }

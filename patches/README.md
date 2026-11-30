@@ -48,6 +48,32 @@ Applied inside the cloned driver (`KSU_DRIVER_PATCH`, then
 regenerate it with `cmd /c "git diff HEAD > ..."` from that tree so the file
 stays LF-only and BOM-free (PowerShell `>` would add a BOM).
 
+## MidoriSU freshness
+
+MidoriSU is deliberately **not pinned**: `config-midori.env` sets only
+`KERNELSU_REPO_BRANCH=xx`, and `scripts/setup-ksu.sh` clones that branch at its
+tip on every build. As of 2026-12-01 the tip is `ec3957a` *"de-inlined susfs"*
+(committed 2026-11-30).
+
+That commit moved the SUSFS integration into the driver (its own `Kconfig`
+menu, `susfs_init()`, `susfs_set_batch_sid()`, the monitor and uid-filter
+calls). `MIDORISU_SUSFS_4.19.patch` is still compatible with it: the kernel
+patch exports everything the driver calls — `susfs_init`,
+`susfs_start_sdcard_monitor_fn`, `susfs_parse_priority_app_strings`,
+`susfs_parse_sus_path_app_strings`, `susfs_set_priority_uid_filter`,
+`susfs_show_variant`, `susfs_set_avc_log_spoofing`, `susfs_add_sus_path_loop`,
+`susfs_set_current_proc_no_su/umounted` — and the only call it does not
+provide, `susfs_set_batch_sid()`, is defined by the driver itself in
+`kernel/selinux/selinux.c`.
+
+The patch carries SUSFS **v2.4.0** (de-inlined). Compare against the 2.x line
+that MidoriSU/backslashxx track, not `simonpunk/susfs4ksu`: that repo's
+`kernel-4.19` branch stopped at the 1.4.2 era (last commit 2025-02-23).
+
+If a later `xx` commit adds a *new* kernel-side symbol, the build fails with an
+undefined `susfs_*` reference — that is the signal to regenerate this patch
+from MidoriSU's current kernel sources.
+
 ## Re-running the check
 
 ```sh

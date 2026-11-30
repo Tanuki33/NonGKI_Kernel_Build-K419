@@ -63,7 +63,7 @@ The example values below are the ones shipped in `config-midori.env`.
 | APatch section options | Optional | Description | Example value |
 |------------------------|----------|-------------|---------------|
 | ADD_APATCH_SUPPORT | <div align="center">✅</div> | Add [required configs](https://apatch.dev/install.html#install-requirements) for [APatch](https://apatch.dev/what-is-apatch.html) and accounting for options written below | <div align="center">`false`</div> |
-| FIX_APATCH_OPENELA | <div align="center">✅</div> | Apply fix for https://github.com/bmax121/APatch/issues/400 | <div align="center">`false`</div> |
+| FIX_APATCH_OPENELA | <div align="center">✅</div> | Apply fix for https://github.com/bmax121/APatch/issues/400. **Obsolete on this branch**: the tree has no `get_cred_rcu()` and no `atomic_long_t` credential counter, so neither this patch nor its `REVERT_ADD_GET_CRED_RCU` fallback applies — see [`patches/README.md`](patches/README.md) | <div align="center">`false`</div> |
 
 <br>
 

@@ -34,7 +34,7 @@ index 32efc08..6bda065 100644
  ifndef KSU_EXPECTED_SIZE
  KSU_EXPECTED_SIZE := 0x033b
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index c504ad6..bcdc8ec 100644
+index c504ad6..084e947 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -27,6 +27,7 @@
@@ -45,36 +45,481 @@ index c504ad6..bcdc8ec 100644
  #include <ss/mls.h>
  #include <ss/conditional.h>
  #include "avc.h"
-@@ -45,6 +46,55 @@
+@@ -45,6 +46,498 @@
  
  #define KSU_SELINUX_HIDE_AVAILABLE (IS_ENABLED(KSU_SELINUX_HIDE_RUNTIME) || IS_ENABLED(KSU_SUSFS_HAS_SELINUX_HOOKS))
  
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
 +/*
-+ * The engine below rebuilds and inspects the security server's internals: it
-+ * duplicates struct selinux_policy, resolves SIDs against a private sidtab and
-+ * swaps the live policy pointer. 4.19 keeps the policy in selinux_state.ss and
-+ * has no selinux_policy object, so there is nothing to stand on here. Keep the
-+ * exported surface for the rest of the driver, report the feature as
-+ * unavailable and leave it off.
++ * 4.19 engine.
++ *
++ * The 5.10 engine works on a duplicated struct selinux_policy that owns a
++ * private sidtab and a string cache. 4.19 keeps the database in
++ * selinux_state.ss, has no struct selinux_policy and no sidtab string cache,
++ * so this build keeps the same external behaviour with a thinner core: the
++ * policydb snapshotted before the KSU rules were applied (selinux/rules.c)
++ * answers the selinuxfs queries, and SIDs are resolved against it. A context
++ * that only exists after the rules -- the su type, the ksu-derived domains --
++ * is simply not found there, which is the hiding.
++ *
++ * selinuxfs dispatches its transaction handlers through write_op[], indexed by
++ * the inode numbers of enum sel_inos, so patching those two slots is enough to
++ * take over /sys/fs/selinux/context and /sys/fs/selinux/access.
 + */
 +#include <linux/cache.h>
++#include <linux/mm.h>
++#include <linux/sched/signal.h>
 +#include <linux/slab.h>
++#include <ss/sidtab.h>
++
++/* security/selinux/selinuxfs.c: SEL_ROOT_INO = 2, SEL_LOAD, SEL_ENFORCE,
++ * SEL_CONTEXT, SEL_ACCESS. */
++#define SEL_CONTEXT_INO 5
++#define SEL_ACCESS_INO 6
++
++#ifndef SIMPLE_TRANSACTION_LIMIT
++#define SIMPLE_TRANSACTION_LIMIT (PAGE_SIZE - sizeof(void *))
++#endif
++
++#define ksu_avc_has_perm_compat(...) avc_has_perm(&selinux_state, __VA_ARGS__)
++#define ksu_security_bounded_transition_compat(...) security_bounded_transition(&selinux_state, __VA_ARGS__)
 +
 +bool ksu_selinux_hide_enabled __read_mostly = false;
 +bool ksu_selinux_hide_running __read_mostly = false;
++static DEFINE_MUTEX(selinux_hide_mutex);
++
++typedef ssize_t (*write_op_fn_419)(struct file *, char *, size_t);
++typedef int (*string_to_context_struct_fn_419)(struct policydb *pol, struct sidtab *sidtabp, char *scontext,
++                                               struct context *ctx, u32 def_sid);
++typedef int (*context_struct_to_string_fn_419)(struct policydb *p, struct context *context, char **scontext,
++                                               u32 *scontext_len);
++typedef void (*context_struct_compute_av_fn_419)(struct policydb *p, struct context *scontext,
++                                                 struct context *tcontext, u16 tclass, struct av_decision *avd,
++                                                 struct extended_perms *xperms);
++typedef int (*setprocattr_fn_419)(const char *name, void *value, size_t size);
++
++static write_op_fn_419 *selinux_write_op;
++static write_op_fn_419 orig_context_write, orig_access_write;
++static bool context_hook_installed, access_hook_installed;
++
++static string_to_context_struct_fn_419 string_to_context_struct_419;
++static context_struct_to_string_fn_419 context_struct_to_string_419;
++static context_struct_compute_av_fn_419 context_struct_compute_av_419;
++
++/* Resolve a context string against the backup policydb, on a scratch copy. */
++static int hide_context_to_sid(const char *scontext, u32 scontext_len, u32 *sid)
++{
++    struct context ctx;
++    char *buf;
++    int rc;
++
++    if (!backup_sepolicy || !backup_sepolicy->sidtab || !string_to_context_struct_419)
++        return -ENOSYS;
++    if (!scontext_len)
++        return -EINVAL;
++
++    buf = kmemdup_nul(scontext, scontext_len, GFP_KERNEL);
++    if (!buf)
++        return -ENOMEM;
++
++    rc = string_to_context_struct_419(&backup_sepolicy->policydb, backup_sepolicy->sidtab, buf, &ctx, SECSID_NULL);
++    kfree(buf);
++    if (rc)
++        return rc;
++
++    rc = sidtab_context_to_sid(backup_sepolicy->sidtab, &ctx, sid);
++    context_destroy(&ctx);
++    return rc;
++}
++
++/*
++ * Same, but hand back a SID of the live policy: a context is accepted only if
++ * the backup knows it, so a domain that exists only after the KSU rules cannot
++ * be selected through /proc/self/attr/current.
++ */
++static int hide_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid)
++{
++    struct context ctx;
++    char *buf;
++    int rc;
++
++    if (!backup_sepolicy || !selinux_state.ss || !string_to_context_struct_419)
++        return -ENOSYS;
++    if (!scontext_len)
++        return -EINVAL;
++
++    buf = kmemdup_nul(scontext, scontext_len, GFP_KERNEL);
++    if (!buf)
++        return -ENOMEM;
++
++    rc = string_to_context_struct_419(&backup_sepolicy->policydb, backup_sepolicy->sidtab, buf, &ctx, SECSID_NULL);
++    kfree(buf);
++    if (rc)
++        return rc;
++
++    rc = -EINVAL;
++    if (!policydb_context_isvalid(&selinux_state.ss->policydb, &ctx))
++        goto out;
++
++    rc = sidtab_context_to_sid(selinux_state.ss->sidtab, &ctx, sid);
++out:
++    context_destroy(&ctx);
++    return rc;
++}
++
++static int hide_sid_to_context(u32 sid, char **scontext, u32 *scontext_len)
++{
++    struct context *ctx;
++
++    if (scontext)
++        *scontext = NULL;
++    *scontext_len = 0;
++    if (!backup_sepolicy || !backup_sepolicy->sidtab || !context_struct_to_string_419)
++        return -ENOSYS;
++
++    ctx = sidtab_search(backup_sepolicy->sidtab, sid);
++    if (!ctx)
++        return -EINVAL;
++
++    return context_struct_to_string_419(&backup_sepolicy->policydb, ctx, scontext, scontext_len);
++}
++
++static void hide_compute_av(u32 ssid, u32 tsid, u16 tclass, struct av_decision *avd)
++{
++    struct context *sctx, *tctx;
++
++    memset(avd, 0, sizeof(*avd));
++    if (!backup_sepolicy || !backup_sepolicy->sidtab || !context_struct_compute_av_419)
++        return;
++
++    sctx = sidtab_search(backup_sepolicy->sidtab, ssid);
++    tctx = sidtab_search(backup_sepolicy->sidtab, tsid);
++    if (!sctx || !tctx)
++        return;
++
++    context_struct_compute_av_419(&backup_sepolicy->policydb, sctx, tctx, tclass, avd, NULL);
++}
++
++ssize_t my_write_context(struct file *file, char *buf, size_t size)
++{
++    char *canon = NULL;
++    u32 sid, len;
++    ssize_t length;
++
++    if (!READ_ONCE(ksu_selinux_hide_running) || current_uid().val < 10000)
++        return orig_context_write(file, buf, size);
++
++    length =
++        ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
++    if (length)
++        goto out;
++
++    length = hide_context_to_sid(buf, size, &sid);
++    if (length)
++        goto out;
++
++    length = hide_sid_to_context(sid, &canon, &len);
++    if (length)
++        goto out;
++
++    length = -ERANGE;
++    if (len > SIMPLE_TRANSACTION_LIMIT) {
++        pr_err("SELinux: %s:  context size (%u) exceeds payload max\n", __func__, len);
++        goto out;
++    }
++
++    memcpy(buf, canon, len);
++    length = len;
++out:
++    kfree(canon);
++    return length;
++}
++
++ssize_t my_write_access(struct file *file, char *buf, size_t size)
++{
++    char *scon = NULL, *tcon = NULL;
++    u32 ssid, tsid;
++    u16 tclass;
++    struct av_decision avd;
++    ssize_t length;
++
++    if (!READ_ONCE(ksu_selinux_hide_running) || current_uid().val < 10000)
++        return orig_access_write(file, buf, size);
++
++    length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
++    if (length)
++        goto out;
++
++    length = -ENOMEM;
++    scon = kzalloc(size + 1, GFP_KERNEL);
++    if (!scon)
++        goto out;
++    tcon = kzalloc(size + 1, GFP_KERNEL);
++    if (!tcon)
++        goto out;
++
++    length = -EINVAL;
++    if (sscanf(buf, "%s %s %hu", scon, tcon, &tclass) != 3)
++        goto out;
++
++    length = hide_context_to_sid(scon, strlen(scon), &ssid);
++    if (length)
++        goto out;
++    length = hide_context_to_sid(tcon, strlen(tcon), &tsid);
++    if (length)
++        goto out;
++
++    hide_compute_av(ssid, tsid, tclass, &avd);
++
++    length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow,
++                       avd.auditdeny, avd.seqno, avd.flags);
++out:
++    kfree(tcon);
++    kfree(scon);
++    return length;
++}
++
++static int __nocfi my_setprocattr_419(const char *name, void *value, size_t size);
++
++static struct ksu_lsm_hook selinux_setprocattr_hook =
++    KSU_LSM_HOOK_INIT(setprocattr, "selinux_setprocattr", my_setprocattr_419, 0);
++
++static u32 hide_ptrace_parent_sid(void)
++{
++    struct task_struct *tracer;
++    u32 sid = 0;
++
++    rcu_read_lock();
++    tracer = ptrace_parent(current);
++    if (tracer)
++        sid = selinux_cred(__task_cred(tracer))->sid;
++    rcu_read_unlock();
++    return sid;
++}
++
++static int __nocfi my_setprocattr_419(const char *name, void *value, size_t size)
++{
++    struct task_security_struct *tsec;
++    struct cred *new;
++    u32 mysid = current_sid(), sid = 0, ptsid;
++    char *str = value;
++    int error;
++
++    if (!READ_ONCE(ksu_selinux_hide_running) || current_uid().val < 10000)
++        goto call_orig;
++    if (strcmp(name, "current"))
++        goto call_orig;
++
++    error = ksu_avc_has_perm_compat(mysid, mysid, SECCLASS_PROCESS, PROCESS__SETCURRENT, NULL);
++    if (error)
++        return error;
++
++    if (size && str[0] && str[0] != '\n') {
++        if (str[size - 1] == '\n') {
++            str[size - 1] = 0;
++            size--;
++        }
++        error = hide_context_to_sid_live(value, size, &sid);
++        if (error)
++            return error;
++    }
++
++    new = prepare_creds();
++    if (!new)
++        return -ENOMEM;
++
++    tsec = selinux_cred(new);
++    error = -EINVAL;
++    if (!sid)
++        goto abort_change;
++
++    error = -EPERM;
++    if (!current_is_single_threaded()) {
++        error = ksu_security_bounded_transition_compat(tsec->sid, sid);
++        if (error)
++            goto abort_change;
++    }
++
++    error = ksu_avc_has_perm_compat(tsec->sid, sid, SECCLASS_PROCESS, PROCESS__DYNTRANSITION, NULL);
++    if (error)
++        goto abort_change;
++
++    ptsid = hide_ptrace_parent_sid();
++    if (ptsid) {
++        error = ksu_avc_has_perm_compat(ptsid, sid, SECCLASS_PROCESS, PROCESS__PTRACE, NULL);
++        if (error)
++            goto abort_change;
++    }
++
++    tsec->sid = sid;
++    commit_creds(new);
++    return size;
++
++abort_change:
++    abort_creds(new);
++    return error;
++
++call_orig:
++    return ((setprocattr_fn_419)selinux_setprocattr_hook.original)(name, value, size);
++}
++
++static void ksu_selinux_hide_unhook_419(void)
++{
++    int ret;
++
++    if (context_hook_installed) {
++        ret = ksu_patch_text(&selinux_write_op[SEL_CONTEXT_INO], &orig_context_write, sizeof(orig_context_write),
++                             KSU_PATCH_TEXT_FLUSH_DCACHE);
++        if (ret)
++            pr_err("selinux_hide: restore context_write failed: %d\n", ret);
++        else
++            context_hook_installed = false;
++    }
++    if (access_hook_installed) {
++        ret = ksu_patch_text(&selinux_write_op[SEL_ACCESS_INO], &orig_access_write, sizeof(orig_access_write),
++                             KSU_PATCH_TEXT_FLUSH_DCACHE);
++        if (ret)
++            pr_err("selinux_hide: restore access_write failed: %d\n", ret);
++        else
++            access_hook_installed = false;
++    }
++    ksu_lsm_unhook(&selinux_setprocattr_hook);
++}
++
++static int ksu_selinux_hide_enable_419(void)
++{
++    write_op_fn_419 my;
++    int ret;
++
++    if (!backup_sepolicy) {
++        pr_err("selinux_hide: no backup sepolicy available, please save the feature and reboot to retry!\n");
++        return -EAGAIN;
++    }
++
++    if (!string_to_context_struct_419)
++        string_to_context_struct_419 = (string_to_context_struct_fn_419)find_kernel_symbol_exact("string_to_context_struct");
++    if (!context_struct_to_string_419)
++        context_struct_to_string_419 = (context_struct_to_string_fn_419)find_kernel_symbol_exact("context_struct_to_string");
++    if (!context_struct_compute_av_419)
++        context_struct_compute_av_419 =
++            (context_struct_compute_av_fn_419)find_kernel_symbol_exact("context_struct_compute_av");
++    if (!string_to_context_struct_419 || !context_struct_to_string_419 || !context_struct_compute_av_419) {
++        pr_err("selinux_hide: SELinux policy helpers unavailable (%d/%d/%d)\n", !!string_to_context_struct_419,
++               !!context_struct_to_string_419, !!context_struct_compute_av_419);
++        return -ENOENT;
++    }
++
++    if (!selinux_write_op) {
++        selinux_write_op = (write_op_fn_419 *)find_kernel_symbol_exact("write_op");
++        if (!selinux_write_op) {
++            pr_err("selinux_hide: write_op not found\n");
++            return -ENOSYS;
++        }
++    }
++
++    if (!selinux_setprocattr_hook.original) {
++        selinux_setprocattr_hook.original = ksu_resolve_symbol_for_functable_hook("selinux_setprocattr");
++        if (!selinux_setprocattr_hook.original) {
++            pr_err("selinux_hide: selinux_setprocattr not found\n");
++            return -ENOENT;
++        }
++    }
++
++    if (context_hook_installed || access_hook_installed || selinux_setprocattr_hook.entry)
++        ksu_selinux_hide_unhook_419();
++
++    orig_context_write = selinux_write_op[SEL_CONTEXT_INO];
++    my = my_write_context;
++    ret = ksu_patch_text(&selinux_write_op[SEL_CONTEXT_INO], &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
++    if (ret) {
++        pr_err("selinux_hide: patch context_write failed: %d\n", ret);
++        goto unhook;
++    }
++    context_hook_installed = true;
++
++    orig_access_write = selinux_write_op[SEL_ACCESS_INO];
++    my = my_write_access;
++    ret = ksu_patch_text(&selinux_write_op[SEL_ACCESS_INO], &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
++    if (ret) {
++        pr_err("selinux_hide: patch access_write failed: %d\n", ret);
++        goto unhook;
++    }
++    access_hook_installed = true;
++
++    ret = ksu_lsm_hook(&selinux_setprocattr_hook);
++    if (ret) {
++        pr_err("selinux_hide: setprocattr hook failed: %d\n", ret);
++        goto unhook;
++    }
++
++    pr_info("selinux_hide: enabled on 4.19 (context, access, setprocattr)\n");
++    return 0;
++
++unhook:
++    ksu_selinux_hide_unhook_419();
++    return ret;
++}
++
++static void ksu_selinux_hide_disable_419(void)
++{
++    pr_info("selinux_hide: disable\n");
++    ksu_selinux_hide_unhook_419();
++}
++
++static int selinux_hide_feature_get(u64 *value)
++{
++    *value = ksu_selinux_hide_enabled ? 1 : 0;
++    return 0;
++}
++
++static int selinux_hide_feature_set(u64 value)
++{
++    bool enable = value != 0;
++    int ret = 0;
++
++    pr_info("selinux_hide: set to %d\n", enable);
++    mutex_lock(&selinux_hide_mutex);
++    if (enable) {
++        if (!ksu_selinux_hide_running) {
++            ret = ksu_selinux_hide_enable_419();
++            if (!ret)
++                WRITE_ONCE(ksu_selinux_hide_running, true);
++        }
++    } else if (ksu_selinux_hide_running) {
++        WRITE_ONCE(ksu_selinux_hide_running, false);
++        ksu_selinux_hide_disable_419();
++    }
++    WRITE_ONCE(ksu_selinux_hide_enabled, ksu_selinux_hide_running || ret == -EAGAIN);
++    mutex_unlock(&selinux_hide_mutex);
++    return ret;
++}
++
++static const struct ksu_feature_handler selinux_hide_handler = {
++    .feature_id = KSU_FEATURE_SELINUX_HIDE,
++    .name = "selinux_hide",
++    .get_handler = selinux_hide_feature_get,
++    .set_handler = selinux_hide_feature_set,
++};
 +
 +void __init ksu_selinux_hide_init(void)
 +{
-+    pr_info("selinux_hide: unavailable on this kernel\n");
++    if (ksu_register_feature_handler(&selinux_hide_handler))
++        pr_err("Failed to register selinux_hide feature handler\n");
++    pr_info("selinux_hide: 4.19 backend ready (context, access, setprocattr)\n");
 +}
 +
 +void __exit ksu_selinux_hide_exit(void)
 +{
++    mutex_lock(&selinux_hide_mutex);
++    WRITE_ONCE(ksu_selinux_hide_running, false);
++    ksu_selinux_hide_unhook_419();
++    mutex_unlock(&selinux_hide_mutex);
++    ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
 +}
 +
 +void ksu_selinux_hide_handle_second_stage(void)
 +{
++    /* Nothing to prepare: the snapshot comes from apply_kernelsu_rules(). */
 +}
 +
 +void ksu_selinux_hide_handle_post_fs_data(void)
@@ -84,16 +529,14 @@ index c504ad6..bcdc8ec 100644
 +void ksu_selinux_hide_drop_backup_if_unused(void)
 +{
 +    /*
-+     * apply_kernelsu_rules() still snapshots the policy for late-load, but no
-+     * engine consults it here, so release it once boot is done.
++     * Keep the snapshot. It is the only pre-rules copy in this tree and the
++     * feature is toggled at runtime from the manager, while a fresh snapshot
++     * can only be taken from apply_kernelsu_rules() at second stage. Dropping
++     * it here, as the 5.10 engine does, would turn every toggle into a reboot.
++     * The cost is one extra policydb for the lifetime of the boot.
 +     */
-+    if (!backup_sepolicy)
-+        return;
-+
-+    sidtab_destroy(backup_sepolicy->sidtab);
-+    kfree(backup_sepolicy->sidtab);
-+    ksu_destroy_sepolicy(backup_sepolicy);
-+    backup_sepolicy = NULL;
++    if (backup_sepolicy)
++        pr_info("selinux_hide: keeping backup sepolicy for runtime toggles\n");
 +}
 +
 +#else /* >= 5.10 */
@@ -101,7 +544,7 @@ index c504ad6..bcdc8ec 100644
  static DEFINE_MUTEX(selinux_hide_mutex);
  bool ksu_selinux_hide_enabled __read_mostly = false;
  bool ksu_selinux_hide_running __read_mostly = false;
-@@ -1233,13 +1283,13 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
+@@ -1233,13 +1726,13 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
      struct type_datum *target;
      u32 masked = 0;
  
@@ -117,7 +560,7 @@ index c504ad6..bcdc8ec 100644
      BUG_ON(!target);
  
      memset(&lo_avd, 0, sizeof(lo_avd));
-@@ -1484,8 +1534,8 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
+@@ -1484,8 +1977,8 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
       */
      avkey.target_class = tclass;
      avkey.specified = AVTAB_AV | AVTAB_XPERMS;
@@ -128,7 +571,7 @@ index c504ad6..bcdc8ec 100644
      ebitmap_for_each_positive_bit(sattr, snode, i)
      {
          ebitmap_for_each_positive_bit(tattr, tnode, j)
-@@ -1592,3 +1642,5 @@ allow:
+@@ -1592,3 +2085,5 @@ allow:
      avd->allowed = 0xffffffff;
      goto out;
  }

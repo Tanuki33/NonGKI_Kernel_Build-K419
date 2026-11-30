@@ -1,0 +1,5 @@
+# Patches are fed to `git apply`, which matches context lines byte for byte.
+# Keep them out of any end-of-line conversion so a Windows checkout does not
+# rewrite them to CRLF.
+*.patch -text
+*.diff  -text

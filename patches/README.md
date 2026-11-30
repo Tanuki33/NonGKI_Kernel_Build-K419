@@ -41,8 +41,26 @@ Applied inside the cloned driver (`KSU_DRIVER_PATCH`, then
 | Patch | Applies on | Selected by | Check |
 |---|---|---|---|
 | `FINASU_DRIVER_4.19.patch` | FinaSU `v1.8.1` (`652b7bc`) | `KSU_DRIVER_PATCH` (FinaSU) | OK — 17 files |
-| `SUKISU_DRIVER_4.19.patch` | SukiSU `builtin` | `KSU_DRIVER_PATCH` (SukiSU) | not verifiable offline (driver repo unreachable here) |
 | `SUKISU_DISABLE_BATCH_SID.patch` | SukiSU `builtin` | `KSU_DRIVER_EXTRA_PATCH` (sukisu-nobatchsid) | not verifiable offline |
+
+`SUKISU_DRIVER_4.19.patch` was **deleted** on 2026-12-01. SukiSU's `builtin`
+driver absorbed all three of its fixes in commit `71d8eee` ("Fix compatibility
+issues"), so applying it now fails: the file it edits
+(`kernel/kernel_includes.h`) no longer exists, and `cpu_spoof.c` / `kpm.c`
+already branch on `LINUX_VERSION_CODE` themselves. SukiSU targets therefore
+build the driver unpatched.
+
+## KernelSU-Next pin
+
+`config-ksun.env` pins `KERNELSU_TAG` to `8002f622b76d066b2c188cbff3fc04ac05452ac3`
+(2026-01-01). Commit `2e595f8` on the same `shockwave` branch turned the driver
+into a SUSFS-first build whose `setuid_hook.c` calls `susfs_is_sid_equal()`,
+`susfs_zygote_sid`, `susfs_set_sid()` and `KERNEL_ZYGOTE_DOMAIN` with no
+`#ifdef CONFIG_KSU_SUSFS` around them, so every later revision needs a kernel
+SUSFS port exposing exactly that API — which none of the patches here provide
+(MidoriSU's and SukiSU's backports have `susfs_set_current_proc_umounted` but
+not `susfs_set_sid`/`susfs_is_sid_equal`). The pin is what keeps the ksun target
+buildable; bump it only together with such a port.
 
 `FINASU_DRIVER_4.19.patch` is generated from `finasu-src` on top of `v1.8.1`;
 regenerate it with `cmd /c "git diff HEAD > ..."` from that tree so the file

@@ -61,6 +61,17 @@ installed as the KernelSU driver.
 
 </details>
 
+### Latest build without digging through run logs
+
+`.github/workflows/publish-latest.yml` runs when **Build Kernel** finishes and copies
+that run's artifacts onto the rolling [`latest` release](../../releases/tag/latest),
+replacing the previous set. Grab the AnyKernel3 zip from there instead of opening the
+Actions run. To republish by hand (for example after deleting the release):
+
+```bash
+gh workflow run publish-latest.yml -f run_id=<Build Kernel run id>
+```
+
 ## What each build gives you
 
 Same kernel tree, same toolchain, same AnyKernel3 — the targets differ only in the root

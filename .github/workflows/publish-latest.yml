@@ -1,0 +1,142 @@
+name: Publish Latest Kernel
+
+# Takes the artifacts of the newest successful "Build Kernel" run and publishes
+# them as assets of a rolling "latest" release, so there is one stable place to
+# download the current kernel instead of digging through run logs.
+#
+# Runs automatically when Build Kernel finishes, or on demand:
+#   gh workflow run publish-latest.yml -f run_id=<Build Kernel run id>
+# Without a run_id the newest successful Build Kernel run is used.
+
+on:
+  workflow_run:
+    workflows: ["Build Kernel"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build Kernel run id (empty = newest successful run)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write   # create/update the rolling release and its assets
+  actions: read     # download artifacts of another run
+
+concurrency:
+  group: publish-latest
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: latest
+      RELEASE_TITLE: Latest kernel build
+
+    steps:
+      - name: Resolve the build run
+        id: build
+        env:
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
+          TRIGGER_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          TRIGGER_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          run_id="${INPUT_RUN_ID:-${TRIGGER_RUN_ID:-}}"
+          if [ -z "$run_id" ]; then
+            run_id=$(gh run list --repo "$GITHUB_REPOSITORY" \
+              --workflow build-kernel.yml --status success --limit 1 \
+              --json databaseId --jq '.[0].databaseId')
+          fi
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "no successful Build Kernel run to publish" >&2
+            exit 1
+          fi
+          branch="${TRIGGER_BRANCH:-$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headBranch --jq .headBranch)}"
+          sha="${TRIGGER_SHA:-$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha)}"
+          {
+            echo "id=$run_id"
+            echo "branch=$branch"
+            echo "sha=$sha"
+            echo "url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing artifacts of run $run_id ($branch @ $sha)"
+
+      - name: Download artifacts of that run
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.build.outputs.id }}
+          github-token: ${{ github.token }}
+          path: dist
+
+      - name: Collect downloadable files
+        id: files
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # Artifact names carry the variant, so keep them: two targets can both
+          # ship a file called remote or Image.gz-dtb.
+          find dist -type f -print0 | while IFS= read -r -d '' f; do
+            rel="${f#dist/}"
+            cp -f "$f" "out/${rel//\//-}"
+          done
+          if [ -z "$(ls -A out)" ]; then
+            echo "the run produced no artifacts" >&2
+            exit 1
+          fi
+          echo "--- files to publish ---"
+          ls -l out
+          echo "count=$(find out -type f | wc -l)" >> "$GITHUB_OUTPUT"
+
+      - name: Write release notes
+        env:
+          RUN_URL: ${{ steps.build.outputs.url }}
+          RUN_ID: ${{ steps.build.outputs.id }}
+          RUN_BRANCH: ${{ steps.build.outputs.branch }}
+          RUN_SHA: ${{ steps.build.outputs.sha }}
+          FILE_COUNT: ${{ steps.files.outputs.count }}
+        run: |
+          set -euo pipefail
+          {
+            echo "Rolling release holding the artifacts of the newest successful **Build Kernel** run."
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Build | [#${RUN_ID}](${RUN_URL}) |"
+            echo "| Commit | \`${RUN_SHA}\` |"
+            echo "| Branch | \`${RUN_BRANCH}\` |"
+            echo "| Files | ${FILE_COUNT} |"
+            echo
+            echo "Every file keeps the artifact name it was uploaded with, so the"
+            echo "kernel variant (manager and target) is visible in the file name."
+            echo "Assets are replaced on each successful build."
+          } > notes.md
+          cat notes.md
+
+      - name: Publish or update the release
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TITLE" --notes-file notes.md --latest
+            # Asset names embed the build time, so drop the previous set first
+            # or the release grows forever.
+            gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' |
+              while IFS= read -r asset; do
+                [ -n "$asset" ] && gh release delete-asset "$RELEASE_TAG" "$asset" \
+                  --repo "$GITHUB_REPOSITORY" --yes
+              done
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TITLE" --notes-file notes.md --latest
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            out/* --clobber
+          echo "published:"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json url,assets --jq '.url, (.assets[] | "  - " + .name + " (" + (.size|tostring) + " bytes)")'

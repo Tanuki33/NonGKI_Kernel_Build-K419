@@ -95,8 +95,13 @@ Legend: ✅ shipped/tested · ⚪ available but not tested in this repo · ❌ n
   [`patches/FINASU_DRIVER_4.19.patch`](patches/FINASU_DRIVER_4.19.patch) (driver shims,
   including the pre-5.10 SELinux policy backend) and
   [`patches/FINASU_419_KERNEL.patch`](patches/FINASU_419_KERNEL.patch) (`path_umount()`).
-  `selinux_hide` and filename transitions have no 4.19 backing and report themselves
-  unavailable. SUSFS is off for this target.
+  `selinux_hide` has its own 4.19 backend: the policydb snapshotted before the rules
+  are applied answers `/sys/fs/selinux/context`, `/sys/fs/selinux/access` and the
+  `current` attribute, so contexts added by the rules are invisible to probing apps.
+  The mmap'd selinuxfs status page and the `inode_setxattr` relabel checks still need
+  5.10 internals and stay unavailable, and so do filename transitions. The feature is
+  off by default and toggled from the manager; the snapshot is kept for the whole boot
+  so a toggle works without rebooting. SUSFS is off for this target.
 
   Verified on device (Redmi `merlin`, 4.19.325): the manager is crowned at boot and
   `su` lands in `u:r:ksu:s0`. Two 4.19 quirks are baked into the patch and must stay:

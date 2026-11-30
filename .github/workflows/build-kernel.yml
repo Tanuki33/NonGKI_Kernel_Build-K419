@@ -28,6 +28,11 @@ on:
         required: true
         default: false
         type: boolean
+      build_finasu:
+        description: 'Build FinaSU (KernelSU fork, built in, tracepoint hooks)'
+        required: true
+        default: false
+        type: boolean
 
 jobs:
   generate-build-matrix:
@@ -43,6 +48,7 @@ jobs:
           if [[ "${{ github.event.inputs.build_midori }}" == "true" ]]; then targets+=("midori"); fi
           if [[ "${{ github.event.inputs.build_ksun }}" == "true" ]]; then targets+=("ksun"); fi
           if [[ "${{ github.event.inputs.build_sukisu }}" == "true" ]]; then targets+=("sukisu"); fi
+          if [[ "${{ github.event.inputs.build_finasu }}" == "true" ]]; then targets+=("finasu"); fi
           # Control variants: plain targets, each backed by its own config-<target>.env
           if [[ "${{ github.event.inputs.build_sukisu_variants }}" == "true" ]]; then
             [[ "${{ github.event.inputs.build_midori }}" == "true" ]] && targets+=("midori-nosusfs")
@@ -96,6 +102,7 @@ jobs:
             SukiSU*)   KSU_TAG=SukiSU ;;
             KernelSU*) KSU_TAG=KernelSU ;;
             MidoriSU*) KSU_TAG=MidoriSU ;;
+            FinaSU*)   KSU_TAG=FinaSU ;;
             "")        KSU_TAG=NoKSU ;;
             *)         KSU_TAG="$KSU_CFG" ;;
         esac
@@ -394,6 +401,19 @@ jobs:
             if [ "${{ env.KSU_KALLSYMS }}" = true ]; then
                 # SukiSU-Nova resolves symbols through kallsyms_on_each_symbol().
                 set_config CONFIG_KALLSYMS y
+            fi
+            if [ "${{ env.KSU_KALLSYMS_ALL }}" = true ]; then
+                # FinaSU looks up data symbols (sys_call_table) directly and its
+                # Kbuild refuses CONFIG_KSU=y without CONFIG_KALLSYMS_ALL.
+                set_config CONFIG_KALLSYMS y
+                set_config CONFIG_KALLSYMS_ALL y
+            fi
+            if [ -n "${KSU_EXTRA_CONFIGS:-}" ]; then
+                # Space separated NAME=VALUE list, for configs a driver needs that
+                # this kernel tree does not carry in the defconfig.
+                for CFG in $KSU_EXTRA_CONFIGS; do
+                    set_config "${CFG%%=*}" "${CFG#*=}"
+                done
             fi
             if [ "${{ env.KSU_KPM }}" = true ]; then
                 # SukiSU KPM extension needs kallsyms (the Kconfig also selects

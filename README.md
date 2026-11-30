@@ -88,6 +88,13 @@ Legend: ✅ shipped/tested · ⚪ available but not tested in this repo · ❌ n
   A/B a driver against MidoriSU.
 * **Pick SukiSU-Nova** only if you need KPM (loadable kernel modules) — expect stricter
   detection by anti-tamper apps.
+* **FinaSU** is a fourth target (`build_finasu` in the workflow,
+  [`config-finasu.env`](config-finasu.env)): driver built in from
+  [`LyraVoid/FinaSU`](https://github.com/LyraVoid/FinaSU) with its default Tracepoint
+  backend, so like MidoriSU it applies **no kernel source patch** — it only needs the
+  Kconfig dependencies (`KPROBES`, `KALLSYMS_ALL`, `FTRACE_SYSCALLS`,
+  `HEADERS_INSTALL`, `EXT4_FS`). SUSFS is off for this target, and the first build is
+  still unproven on this tree.
 
 ## Options Guide
 

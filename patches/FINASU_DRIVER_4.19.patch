@@ -134,6 +134,58 @@ index c504ad6..bcdc8ec 100644
  }
 +
 +#endif /* >= 5.10 */
+diff --git a/kernel/hook/arm64/patch_memory.c b/kernel/hook/arm64/patch_memory.c
+index 185557c..47f0abf 100644
+--- a/kernel/hook/arm64/patch_memory.c
++++ b/kernel/hook/arm64/patch_memory.c
+@@ -45,22 +45,44 @@ unsigned long phys_from_virt(unsigned long addr, int *err)
+ #endif
+ 
+     pud = pud_offset(p4d, addr);
+-    if (pud_none(*pud) || pud_bad(*pud))
++    if (pud_none(*pud))
+         goto fail;
+ #if defined(pud_leaf)
+     if (pud_leaf(*pud)) {
+         return __pud_to_phys(*pud) + ((addr & ~PUD_MASK));
+     }
++#else
++    /*
++     * 4.19 has no pud_leaf(): a 1 GiB block is a section, and pud_bad()
++     * reports exactly that, so the block has to be recognised before the
++     * walk descends past it.
++     */
++    if (pud_sect(*pud)) {
++        return __pud_to_phys(*pud) + ((addr & ~PUD_MASK));
++    }
+ #endif
++    if (pud_bad(*pud))
++        goto fail;
+ 
+     pmd = pmd_offset(pud, addr);
++    if (pmd_none(*pmd))
++        goto fail;
+ #if defined(pmd_leaf)
+     if (pmd_leaf(*pmd)) {
+         return __pmd_to_phys(*pmd) + ((addr & ~PMD_MASK));
+     }
++#else
++    /*
++     * Same story for the 2 MiB blocks the kernel image and its rodata are
++     * mapped with: pmd_bad() is true for a section on 4.19, so descending
++     * straight to pte_offset_kernel() reports -ENOENT and the syscall
++     * table patch never lands.
++     */
++    if (pmd_sect(*pmd)) {
++        return __pmd_to_phys(*pmd) + ((addr & ~PMD_MASK));
++    }
+ #endif
+-
+-    if (pmd_none(*pmd) || pmd_bad(*pmd))
++    if (pmd_bad(*pmd))
+         goto fail;
+ 
+     pte = pte_offset_kernel(pmd, addr);
 diff --git a/kernel/include/ksu_compat.h b/kernel/include/ksu_compat.h
 new file mode 100644
 index 0000000..889ce20
@@ -541,6 +593,25 @@ index 10d0326..adac91f 100644
      kfree(fake);
  }
  
+diff --git a/kernel/runtime/boot_event.c b/kernel/runtime/boot_event.c
+index d7899f8..b4557d7 100644
+--- a/kernel/runtime/boot_event.c
++++ b/kernel/runtime/boot_event.c
+@@ -33,6 +33,14 @@ void on_post_fs_data(void)
+     ksu_dynamic_manager_load();
+ #endif
+     ksu_observer_init();
++    /*
++     * Crown a manager that was installed before this boot: the /data/system
++     * watch only reports later packages.list writes, and on 4.19 that
++     * notification path is the one piece with no upstream backing. Scanning
++     * once here keeps a pre-installed manager usable even if the watch stays
++     * silent.
++     */
++    track_throne(false);
+     // Sanity check for safe mode only needs early-boot input samples.
+     ksu_stop_input_hook_runtime();
+     ksu_selinux_hide_handle_post_fs_data();
 diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
 index 569ab15..ab065fc 100644
 --- a/kernel/selinux/rules.c

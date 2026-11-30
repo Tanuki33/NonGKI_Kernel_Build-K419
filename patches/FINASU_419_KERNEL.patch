@@ -1,0 +1,39 @@
+diff --git a/fs/namespace.c b/fs/namespace.c
+index cac1491..771e546 100644
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -1635,6 +1635,34 @@ out:
+ 	return retval;
+ }
+ 
++#ifdef CONFIG_KSU
++/*
++ * path_umount - take a mount away from the current namespace
++ *
++ * KernelSU's kernel_umount feature resolves a list of paths and detaches the
++ * mounts under them before an app is allowed to run. Mainline only grew this
++ * helper in 5.9, and the built-in driver calls it by name, so provide the same
++ * contract here: the caller hands over the references it holds and this drops
++ * them after do_umount() has reaped the mount (a plain path_put() would clear
++ * mnt_expiry_mark and keep the mount around).
++ */
++int path_umount(struct path *path, int flags)
++{
++	struct mount *mnt = real_mount(path->mnt);
++	int retval;
++
++	if (!check_mnt(mnt))
++		return -EINVAL;
++
++	retval = do_umount(mnt, flags);
++
++	dput(path->dentry);
++	mntput_no_expire(mnt);
++
++	return retval;
++}
++#endif /* CONFIG_KSU */
++
+ /*
+  * __detach_mounts - lazily unmount all mounts on the specified dentry
+  *

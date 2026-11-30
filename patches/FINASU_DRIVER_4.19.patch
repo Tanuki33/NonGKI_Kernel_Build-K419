@@ -1,0 +1,49 @@
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index 1e96b9a..57da57c 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -111,6 +111,9 @@ endif
+ 
+ ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include
+ 
++# 4.19 shims: MODULE_IMPORT_NS (5.4+) and the TWA_* task_work modes (5.9+).
++ccflags-y += -include $(KSU_KERNEL_DIR)/include/ksu_compat.h
++
+ ifeq ($(CONFIG_KSU_SUSFS),y)
+ # SUSFS v2.4.0 makes the driver register the types and allow rules it injects.
+ # Earlier patch sets have no such entry points, so the call sites are compiled out.
+diff --git a/kernel/include/ksu_compat.h b/kernel/include/ksu_compat.h
+new file mode 100644
+index 0000000..889ce20
+--- /dev/null
++++ b/kernel/include/ksu_compat.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Build shims for kernels older than the ones this driver is developed on.
++ *
++ * MODULE_IMPORT_NS() arrived in 5.4 and the TWA_* task_work modes in 5.9; this
++ * 4.19 tree has neither, so define them here instead of touching every call
++ * site. The header is force-included from Kbuild, so it is in effect for every
++ * translation unit of the driver.
++ */
++#ifndef _KSU_COMPAT_H
++#define _KSU_COMPAT_H
++
++#include <linux/version.h>
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++#ifndef MODULE_IMPORT_NS
++/* symbol namespaces only exist for modules on these kernels */
++#define MODULE_IMPORT_NS(ns)
++#endif
++#endif
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++#ifndef TWA_RESUME
++/* task_work_add() still takes the "notify" boolean here */
++#define TWA_RESUME true
++#endif
++#endif
++
++#endif /* _KSU_COMPAT_H */
